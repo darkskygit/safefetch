@@ -26,6 +26,7 @@ let response = safe_fetch(&SafeFetchRequest {
   allow_http: Some(false),
   allow_private_target_origin: None,
   ech_config_list: None,
+  extra_root_certs_pem: None,
 })?;
 
 assert!(response.status < 400);
@@ -37,6 +38,17 @@ assert!(response.status < 400);
 ECH is disabled unless `SafeFetchRequest::ech_config_list` is provided. For
 Cloudflare-hosted targets, `safefetch::ech::cloudflare_https_ech_config_list`
 can resolve the HTTPS record and extract the ECH config list.
+
+## Extra trusted root certificates
+
+By default, TLS verification trusts only the public webpki root set. If you
+fetch from a server whose certificate is issued by an internal PKI (for
+example an internal OIDC provider such as FreeIPA or AD CS), set
+`SafeFetchRequest::extra_root_certs_pem` to a PEM bundle containing one or
+more `-----BEGIN CERTIFICATE-----` blocks with the additional root CA
+certificates. These roots are added **on top of** the webpki roots, not in
+place of them, and they apply only to that single request. When the field is
+`None`, behavior is unchanged.
 
 ## License
 

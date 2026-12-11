@@ -7,6 +7,7 @@ use reqwest::{
   header::{HeaderMap, HeaderName, HeaderValue},
 };
 use rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES;
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use url::Url;
 
 use crate::{SafeFetchMethod, SafeFetchResponse};
@@ -46,22 +47,39 @@ pub(crate) fn build_pinned_client(
   addrs: &[SocketAddr],
   timeout: Duration,
   ech_config_list: Option<&[u8]>,
+  extra_roots_pem: Option<&[u8]>,
 ) -> AnyResult<Client> {
   let host = url.host_str().context("blocked_hostname")?;
   Client::builder()
     .timeout(timeout)
     .no_proxy()
     .redirect(reqwest::redirect::Policy::none())
-    .tls_backend_preconfigured(webpki_tls_config(ech_config_list)?)
+    .tls_backend_preconfigured(webpki_tls_config(ech_config_list, extra_roots_pem)?)
     .resolve_to_addrs(host, addrs)
     .build()
     .context("failed to build http client")
 }
 
-fn webpki_tls_config(ech_config_list: Option<&[u8]>) -> AnyResult<rustls::ClientConfig> {
-  let root_store = rustls::RootCertStore {
+fn webpki_tls_config(
+  ech_config_list: Option<&[u8]>,
+  extra_roots_pem: Option<&[u8]>,
+) -> AnyResult<rustls::ClientConfig> {
+  let mut root_store = rustls::RootCertStore {
     roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
   };
+  if let Some(extra_roots_pem) = extra_roots_pem {
+    let mut added = 0usize;
+    for cert in CertificateDer::pem_slice_iter(extra_roots_pem) {
+      let cert = cert.context("malformed certificate in extra root PEM bundle")?;
+      root_store
+        .add(cert)
+        .context("extra root certificate rejected by trust store")?;
+      added += 1;
+    }
+    if added == 0 {
+      bail!("extra root PEM bundle contains no certificates");
+    }
+  }
   let provider = rustls::crypto::aws_lc_rs::default_provider();
   let builder = rustls::ClientConfig::builder_with_provider(provider.clone().into());
 
@@ -159,12 +177,162 @@ fn response_headers(headers: &HeaderMap) -> HashMap<String, String> {
 
 #[cfg(test)]
 mod tests {
+  use std::{
+    io::{Read as _, Write as _},
+    net::TcpListener,
+    sync::Arc,
+    thread,
+  };
+
+  use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, IsCa, KeyPair, KeyUsagePurpose};
+
   use super::*;
+  use crate::{SafeFetchMethod, SafeFetchRequest};
+
+  fn make_ca(label: &str) -> (String, rcgen::CertifiedIssuer<'static, KeyPair>) {
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.distinguished_name = DistinguishedName::new();
+    params.distinguished_name.push(rcgen::DnType::CommonName, label);
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let key_pair = KeyPair::generate().unwrap();
+    let issuer = rcgen::CertifiedIssuer::self_signed(params, key_pair).unwrap();
+    (issuer.pem(), issuer)
+  }
 
   #[test]
   fn builds_https_client_with_embedded_roots() {
     let url = Url::parse("https://example.com/").unwrap();
     let addrs = ["93.184.216.34:443".parse().unwrap()];
-    build_pinned_client(&url, &addrs, Duration::from_secs(1), None).unwrap();
+    build_pinned_client(&url, &addrs, Duration::from_secs(1), None, None).unwrap();
+  }
+
+  #[test]
+  fn tls_config_without_extra_roots_still_builds() {
+    webpki_tls_config(None, None).unwrap();
+  }
+
+  #[test]
+  fn tls_config_accepts_single_extra_root_ca() {
+    let (pem, _issuer) = make_ca("test-ca-one");
+    webpki_tls_config(None, Some(pem.as_bytes())).unwrap();
+  }
+
+  #[test]
+  fn tls_config_accepts_bundle_with_two_root_cas() {
+    let (pem_one, _issuer_one) = make_ca("test-ca-one");
+    let (pem_two, _issuer_two) = make_ca("test-ca-two");
+    let bundle = format!("{pem_one}{pem_two}");
+    webpki_tls_config(None, Some(bundle.as_bytes())).unwrap();
+  }
+
+  #[test]
+  fn tls_config_rejects_empty_bundle() {
+    assert!(webpki_tls_config(None, Some(b"")).is_err());
+  }
+
+  #[test]
+  fn tls_config_rejects_bundle_without_certificate_block() {
+    let garbage = b"not a pem bundle at all\njust text\n";
+    assert!(webpki_tls_config(None, Some(garbage)).is_err());
+    let other_block = b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+    assert!(webpki_tls_config(None, Some(other_block)).is_err());
+  }
+
+  #[test]
+  fn tls_config_rejects_corrupted_pem_block() {
+    let corrupted = b"-----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n-----END CERTIFICATE-----\n";
+    assert!(webpki_tls_config(None, Some(corrupted)).is_err());
+  }
+
+  /// Spawns a loopback TLS server presenting a certificate for 127.0.0.1
+  /// signed by the given CA. Returns the bound port.
+  fn spawn_tls_server(issuer: &rcgen::CertifiedIssuer<'static, KeyPair>) -> u16 {
+    let mut params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    params.distinguished_name = DistinguishedName::new();
+    params.distinguished_name.push(rcgen::DnType::CommonName, "localhost");
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = params.signed_by(&leaf_key, issuer).unwrap();
+    let server_config = rustls::ServerConfig::builder()
+      .with_no_client_auth()
+      .with_single_cert(
+        vec![leaf.der().clone()],
+        rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+      )
+      .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = Arc::new(server_config);
+    thread::spawn(move || {
+      for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let config = config.clone();
+        thread::spawn(move || {
+          let mut conn = rustls::ServerConnection::new(config).unwrap();
+          let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+          let mut buf = [0u8; 4096];
+          let _ = tls.read(&mut buf);
+          let _ = tls.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+          let _ = tls.flush();
+        });
+      }
+    });
+    port
+  }
+
+  fn loopback_request(port: u16, extra_root_certs_pem: Option<Vec<u8>>) -> SafeFetchRequest {
+    SafeFetchRequest {
+      url: format!("https://127.0.0.1:{port}/"),
+      method: Some(SafeFetchMethod::Get),
+      headers: None,
+      body: None,
+      timeout_ms: Some(5_000),
+      max_redirects: Some(0),
+      max_bytes: Some(1024),
+      allowed_headers: None,
+      allowed_hosts: None,
+      allow_http: Some(false),
+      allow_private_target_origin: Some(true),
+      ech_config_list: None,
+      extra_root_certs_pem,
+    }
+  }
+
+  #[test]
+  fn fetch_loopback_tls_server_with_extra_root_cert() {
+    let (ca_pem, issuer) = make_ca("loopback-test-ca");
+    let port = spawn_tls_server(&issuer);
+    let request = |extra_root_certs_pem| loopback_request(port, extra_root_certs_pem);
+
+    // Without the extra root, the internal CA is unknown and the fetch must
+    // fail with a TLS trust error, not for any unrelated reason.
+    let err = crate::safe_fetch(&request(None)).unwrap_err();
+    let chain = format!("{err:#}");
+    assert!(
+      chain.contains("UnknownIssuer") || chain.contains("certificate"),
+      "expected a TLS trust error, got: {chain}"
+    );
+
+    // With the CA supplied per request, the same fetch succeeds.
+    let response = crate::safe_fetch(&request(Some(ca_pem.into_bytes()))).unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"ok");
+  }
+
+  #[test]
+  fn fetch_loopback_rejects_unrelated_extra_root_cert() {
+    let (_ca_pem, issuer) = make_ca("loopback-test-ca");
+    let port = spawn_tls_server(&issuer);
+    let (unrelated_ca_pem, _unrelated_issuer) = make_ca("unrelated-test-ca");
+
+    // Supplying an unrelated CA must not weaken verification: the fetch still
+    // fails with a TLS trust error.
+    let request = loopback_request(port, Some(unrelated_ca_pem.into_bytes()));
+    let err = crate::safe_fetch(&request).unwrap_err();
+    let chain = format!("{err:#}");
+    assert!(
+      chain.contains("UnknownIssuer") || chain.contains("certificate"),
+      "expected a TLS trust error, got: {chain}"
+    );
   }
 }
