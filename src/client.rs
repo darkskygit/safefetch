@@ -280,11 +280,8 @@ mod tests {
     port
   }
 
-  #[test]
-  fn fetch_loopback_tls_server_with_extra_root_cert() {
-    let (ca_pem, issuer) = make_ca("loopback-test-ca");
-    let port = spawn_tls_server(&issuer);
-    let request = |extra_root_certs_pem: Option<Vec<u8>>| SafeFetchRequest {
+  fn loopback_request(port: u16, extra_root_certs_pem: Option<Vec<u8>>) -> SafeFetchRequest {
+    SafeFetchRequest {
       url: format!("https://127.0.0.1:{port}/"),
       method: Some(SafeFetchMethod::Get),
       headers: None,
@@ -298,7 +295,14 @@ mod tests {
       allow_private_target_origin: Some(true),
       ech_config_list: None,
       extra_root_certs_pem,
-    };
+    }
+  }
+
+  #[test]
+  fn fetch_loopback_tls_server_with_extra_root_cert() {
+    let (ca_pem, issuer) = make_ca("loopback-test-ca");
+    let port = spawn_tls_server(&issuer);
+    let request = |extra_root_certs_pem| loopback_request(port, extra_root_certs_pem);
 
     // Without the extra root, the internal CA is unknown and the fetch must
     // fail with a TLS trust error, not for any unrelated reason.
@@ -313,5 +317,22 @@ mod tests {
     let response = crate::safe_fetch(&request(Some(ca_pem.into_bytes()))).unwrap();
     assert_eq!(response.status, 200);
     assert_eq!(response.body, b"ok");
+  }
+
+  #[test]
+  fn fetch_loopback_rejects_unrelated_extra_root_cert() {
+    let (_ca_pem, issuer) = make_ca("loopback-test-ca");
+    let port = spawn_tls_server(&issuer);
+    let (unrelated_ca_pem, _unrelated_issuer) = make_ca("unrelated-test-ca");
+
+    // Supplying an unrelated CA must not weaken verification: the fetch still
+    // fails with a TLS trust error.
+    let request = loopback_request(port, Some(unrelated_ca_pem.into_bytes()));
+    let err = crate::safe_fetch(&request).unwrap_err();
+    let chain = format!("{err:#}");
+    assert!(
+      chain.contains("UnknownIssuer") || chain.contains("certificate"),
+      "expected a TLS trust error, got: {chain}"
+    );
   }
 }
