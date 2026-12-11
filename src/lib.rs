@@ -41,6 +41,12 @@ pub struct SafeFetchRequest {
   pub allow_http: Option<bool>,
   pub allow_private_target_origin: Option<bool>,
   pub ech_config_list: Option<Vec<u8>>,
+  /// Additional trusted root CA certificates in PEM format, added on top of
+  /// the built-in webpki roots (they extend the trust store, they do not
+  /// replace it). The bundle may contain several `-----BEGIN CERTIFICATE-----`
+  /// blocks. Typical use case: an internal OIDC provider whose CA is not
+  /// part of the public webpki set. `None` keeps the trust store unchanged.
+  pub extra_root_certs_pem: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
@@ -107,7 +113,13 @@ pub fn safe_fetch(request: &SafeFetchRequest) -> AnyResult<SafeFetchResponse> {
 
   for redirect_count in 0..=max_redirects {
     let addrs = resolve_safe_socket_addrs(&current, allow_private_origins.as_deref())?;
-    let client = build_pinned_client(&current, &addrs, timeout, request.ech_config_list.as_deref())?;
+    let client = build_pinned_client(
+      &current,
+      &addrs,
+      timeout,
+      request.ech_config_list.as_deref(),
+      request.extra_root_certs_pem.as_deref(),
+    )?;
     let response = send_request(&client, method, current.clone(), headers.clone(), request.body.clone())?;
 
     if response.status().is_redirection() {
@@ -147,6 +159,7 @@ pub fn fetch_remote_attachment(request: &RemoteAttachmentFetchRequest) -> AnyRes
     allow_http: None,
     allow_private_target_origin: request.allow_private_target_origin,
     ech_config_list: None,
+    extra_root_certs_pem: None,
   })?;
   if !(200..300).contains(&response.status) {
     bail!("fetch_failed_status: {}", response.status);
@@ -195,6 +208,7 @@ pub fn infer_remote_mime_type(request: &RemoteMimeTypeRequest) -> String {
     allow_http: None,
     allow_private_target_origin: None,
     ech_config_list: None,
+    extra_root_certs_pem: None,
   }) else {
     return "application/octet-stream".to_string();
   };

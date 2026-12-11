@@ -7,7 +7,7 @@ license     = "AGPL-3.0-only"
 name        = "safefetch"
 readme      = "README.md"
 repository  = "https://github.com/darkskygit/safefetch"
-version     = "0.1.0"
+version     = "0.2.0"
 
 [dependencies]
 anyhow = "1.0"
@@ -34,3 +34,4 @@ webpki-roots = "1"
 
 [dev-dependencies]
 base64-simd = "0.8"
+rcgen = "0.14"
