@@ -300,8 +300,14 @@ mod tests {
       extra_root_certs_pem,
     };
 
-    // Without the extra root, the internal CA is unknown and the fetch fails.
-    assert!(crate::safe_fetch(&request(None)).is_err());
+    // Without the extra root, the internal CA is unknown and the fetch must
+    // fail with a TLS trust error, not for any unrelated reason.
+    let err = crate::safe_fetch(&request(None)).unwrap_err();
+    let chain = format!("{err:#}");
+    assert!(
+      chain.contains("UnknownIssuer") || chain.contains("certificate"),
+      "expected a TLS trust error, got: {chain}"
+    );
 
     // With the CA supplied per request, the same fetch succeeds.
     let response = crate::safe_fetch(&request(Some(ca_pem.into_bytes()))).unwrap();
